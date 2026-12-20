@@ -21,7 +21,22 @@ from tkinter import ttk, messagebox
 # ---------------- НОРМЫ (править только здесь) ----------------
 N_OSMOTR = 8.0  # осмотр и проверка забоя, мин
 N_BOEVIK = 0.2  # изготовление боевиков, мин на 1 боевик (по норме на 100 шт)
-N_ZARYAD_SHPUR = 1.8  # заряжание и забойка, мин/шпур
+NORM_ZARYAD = [
+    (1.25, 0.76),
+    (1.75, 0.71),
+    (2.25, 0.66),
+    (2.75, 0.61),
+    (3.25, 0.57),
+]  # Сб. № 89, табл. 3.2: заряжание и забойка, мин на 1 м шпура (вручную, огневое взрывание)
+
+
+def norm_zaryad(glubina):
+    for granica, norma in NORM_ZARYAD:
+        if glubina <= granica:
+            return norma
+    return NORM_ZARYAD[-1][1]  # глубже 3,25 м — по последней графе
+
+
 N_MONTAZH = 8.0  # монтаж ЭД-ДШ, проверка сети, взрывание, мин
 N_ISKRA = 5.0  # укрытие забоя, отход людей (ИСКРА Ш), мин
 
@@ -37,6 +52,14 @@ K_UGLA_MAX = 0.04  # прибавка K угла при 30° наклона шп
 K_UGLA_OT = 30.0
 K_PODEM_SHAG = 0.05  # прибавка K подъёма за каждые 15 м набора
 K_PODEM_OT = 15.0
+K_VISOTA = 1.43  # высота забоя свыше 2,0 м: 0,70 к норме выработки -> 1/0,70 = 1,43 к норме времени (Сб. № 89, табл. 3.16)
+
+PRIMECHANIE = (
+    "Примечание. Расчёт выполнен для условий передвижения по ровной поверхности "
+    "и нормальных условий заряжания. При передвижении по лестницам, наклонным "
+    "или загромождённым выработкам время доставки ВМ и заряжания может быть "
+    "увеличено (поправочные коэффициенты — Сб. № 89)."
+)
 # ---------------------------------------------------------------
 
 # ---------------- НОРМАТИВНАЯ БАЗА ДЛЯ DOCX ----------------
@@ -159,14 +182,9 @@ def vremya_reisa(massa_kg, priv):
     return (massa_kg / 1000.0) * stavka(priv) * 60.0
 
 
-def bazovyi_cikl(n_shpurov):
-    return (
-        N_OSMOTR
-        + N_BOEVIK * n_shpurov
-        + N_MONTAZH
-        + N_ISKRA
-        + N_ZARYAD_SHPUR * n_shpurov
-    )
+def bazovyi_cikl(n_shpurov, glubina):
+    zaryad = norm_zaryad(glubina) * glubina * n_shpurov
+    return (N_OSMOTR + N_BOEVIK * n_shpurov + N_MONTAZH + N_ISKRA + zaryad), zaryad
 
 
 def fmt_mm(minuty):
@@ -174,7 +192,15 @@ def fmt_mm(minuty):
     return f"{m // 60} ч {m % 60:02d} мин"
 
 
-def rasschet(uchastki, massa_vv, n_shpurov, glubina, naklon):
+def fmt_uch(ug):
+    """Один участок: '10 м вверх +30°', '20 м вниз -36°' или '10 м по прямой'."""
+    ug_str = f"{abs(ug):.1f}".rstrip("0").rstrip(".").replace(".", ",")
+    if abs(ug) < 1e-9:
+        return "по прямой"
+    return f"{'вверх' if ug > 0 else 'вниз'} {'+' if ug > 0 else '-'}{ug_str}°"
+
+
+def rasschet(uchastki, massa_vv, n_shpurov, glubina, naklon, visota=False):
     """Возвращает (отчёт для окна, данные для docx)."""
     dlina = nabbor = 0.0
     detali = []
@@ -188,11 +214,14 @@ def rasschet(uchastki, massa_vv, n_shpurov, glubina, naklon):
     reis = reisy(massa_vv)
     t_per = [vremya_reisa(m, priv) for m in reis]
     perenoska = sum(t_per)
-
+    est_marshrut = any(d > 0 for d, _ in uchastki)
+    if not est_marshrut:
+        reis, t_per, perenoska = [], [], 0.0
     k_ugla = 1.0 + K_UGLA_MAX * naklon / K_UGLA_OT
     k_podem = 1.0 + K_PODEM_SHAG * nabbor / K_PODEM_OT
-    k_obsh = k_ugla * k_podem
-    baza = bazovyi_cikl(n_shpurov)
+    k_visota = K_VISOTA if visota else 1.0
+    k_obsh = k_ugla * k_podem * k_visota
+    baza, zaryad = bazovyi_cikl(n_shpurov, glubina)
     cikl = baza * k_obsh
 
     OSNOV_PER = "приказ Ростехнадзора № 494, п. 51: ВМ не более 10 кг при совместной переноске с СИ,без СИ в сумках — до 24 кг, п. 52,ЕНиР § Е1-19, стр. 6 (особая осторожность)"
@@ -208,18 +237,24 @@ def rasschet(uchastki, massa_vv, n_shpurov, glubina, naklon):
         f"глубина: {glubina:.1f} м | наклон: {naklon:.0f}°"
     )
     L.append("")
-    L.append("МАРШРУТ ПЕРЕНОСА")
-    for d, ug, nb in detali:
-        L.append(f"  {d:.1f} м @ {ug:+.1f}°  ->  набор {nb:.1f} м")
-    L.append(
-        f"  Итого: длина {dlina:.1f} м, набор {nabbor:.1f} м | "
-        f"Приведённое расстояние: {priv:.0f} м"
-    )
-    L.append("")
-    L.append("ПЕРЕНОСКА ВМ (§ Е1-19, стр. 6 — особая осторожность)")
-    for i, (m, t) in enumerate(zip(reis, t_per), 1):
-        L.append(f"  Рейс {i}: {m:.1f} кг  ->  {t:.0f} мин")
-    L.append(f"  Итого переноска: {perenoska:.0f} мин  (§ Е1-19, особая осторожность)")
+    if est_marshrut:
+        L.append("МАРШРУТ ПЕРЕНОСА")
+        for d, ug, nb in detali:
+            L.append(f"  {d:.1f} м {fmt_uch(ug)}  ->  набор {nb:.1f} м")
+        L.append(
+            f"  Итого: длина {dlina:.1f} м, набор {nabbor:.1f} м | "
+            f"Приведённое расстояние: {priv:.0f} м"
+        )
+        L.append("")
+        L.append(f"ПЕРЕНОСКА ВМ ({OSNOV_PER})")
+        for i, (m, t) in enumerate(zip(reis, t_per), 1):
+            L.append(f"  Рейс {i}: {m:.1f} кг  ->  {t:.0f} мин")
+        L.append(f"  Итого переноска: {perenoska:.0f} мин")
+    else:
+        L.append(
+            "МАРШРУТ ПЕРЕНОСА: не задан — время доставки ВМ не учитывается.\n"
+            "  Для учёта укажите участки маршрута (длина и угол) в блоке «Маршрут»."
+        )
     L.append("")
     L.append("ЦИКЛ ВЗРЫВАНИЯ — элементные нормы (Сб. 89 / ЕНиР)")
     L.append(f"  Осмотр и проверка забоя{'':24}{N_OSMOTR:.1f} мин")
@@ -228,24 +263,42 @@ def rasschet(uchastki, massa_vv, n_shpurov, glubina, naklon):
         f"{'':14}{N_BOEVIK * n_shpurov:.1f} мин"
     )
     L.append(
-        f"  Заряжание {n_shpurov:.0f} шпуров{'':17}{N_ZARYAD_SHPUR * n_shpurov:.1f} мин"
+        f"  Заряжание {n_shpurov:.0f} шпуров × {glubina:.1f} м"
+        f" × {norm_zaryad(glubina):.2f} мин/м{'':2}{zaryad:.1f} мин"
     )
     L.append(f"  Монтаж ЭД-ДШ, проверка сети, взрывание{'':9}{N_MONTAZH:.1f} мин")
     L.append(f"  Укрытие забоя, отход людей (ИСКРА Ш){'':14}{N_ISKRA:.1f} мин")
     L.append(f"  База до коэффициентов:{'':26}{baza:.1f} мин")
-    L.append(f"  K угол шпуров {k_ugla:.2f} x K подъём {k_podem:.2f} = {k_obsh:.2f}")
+    L.append(
+        f"  K угол шпуров {k_ugla:.2f} x K подъём {k_podem:.2f}"
+        + (f" x K высота {k_visota:.2f}" if visota else "")
+        + f" = {k_obsh:.2f}"
+    )
     L.append(f"  Итого цикл взрывания: {fmt_mm(cikl)}")
     L.append("")
     L.append("СВОДКА ЦИКЛА")
-    L.append(f"  Переноска ВМ .......... {perenoska:.0f} мин")
+    L.append(
+        f"  Переноска ВМ .......... {perenoska:.0f} мин"
+        + ("" if est_marshrut else "  (маршрут не задан)")
+    )
     L.append(f"  Цикл взрывания ........ {fmt_mm(cikl)}")
     L.append("=" * 52)
-    L.append(f"ИТОГО «пришёл — занес ВМ — зарядил — ушёл»: {fmt_mm(perenoska + cikl)}")
+    L.append(f"ИТОГО «пришёл — занёс ВМ — зарядил — ушёл»: {fmt_mm(perenoska + cikl)}")
 
-    elementy = [("ПЕРЕНОСКА ВМ",)]
-    for i, m in enumerate(reis):
-        elementy.append((f"Рейс {i + 1}: {m:.1f} кг", f"{t_per[i]:.0f}", OSNOV_PER))
-    elementy.append(("Итого переноска", f"{perenoska:.0f}", OSNOV_PER))
+    elementy = []
+    if est_marshrut:
+        elementy.append(("ПЕРЕНОСКА ВМ",))
+        for i, m in enumerate(reis):
+            elementy.append((f"Рейс {i + 1}: {m:.1f} кг", f"{t_per[i]:.0f}", OSNOV_PER))
+        elementy.append(("Итого переноска", f"{perenoska:.0f}", OSNOV_PER))
+    else:
+        elementy.append(
+            (
+                "ПЕРЕНОСКА ВМ — маршрут не задан, время доставки не учитывается",
+                "0",
+                OSNOV_PER,
+            )
+        )
     elementy.append(("ЦИКЛ ВЗРЫВАНИЯ",))
     elementy.append(("Осмотр и проверка забоя", f"{N_OSMOTR:.1f}", OSNOV_CIKL))
     elementy.append(
@@ -257,8 +310,9 @@ def rasschet(uchastki, massa_vv, n_shpurov, glubina, naklon):
     )
     elementy.append(
         (
-            f"Заряжание ({n_shpurov:.0f} шпуров)",
-            f"{N_ZARYAD_SHPUR * n_shpurov:.1f}",
+            f"Заряжание и забойка ({n_shpurov:.0f} шпуров × {glubina:.1f} м"
+            f" × {norm_zaryad(glubina):.2f} мин/м)",
+            f"{zaryad:.1f}",
             OSNOV_CIKL,
         )
     )
@@ -274,15 +328,22 @@ def rasschet(uchastki, massa_vv, n_shpurov, glubina, naklon):
             ("Шпуров", f"{n_shpurov:.0f}"),
             ("Глубина шпура", f"{glubina:.1f} м"),
             ("Наклон шпуров", f"{naklon:.0f}°"),
+            ("Высота забоя", "свыше 2,0 м" if visota else "до 2,0 м"),
             (
                 "Маршрут",
-                " + ".join(f"{dl:.0f} м @ {ug:+.0f}°" for dl, ug in uchastki)
-                + f"; набор {nabbor:.1f} м",
+                (
+                    " + ".join(f"{dl:.0f} м {fmt_uch(ug)}" for dl, ug in uchastki)
+                    + f"; набор {nabbor:.1f} м"
+                )
+                if est_marshrut
+                else "не задан",
             ),
-            ("Приведённое расстояние", f"{priv:.0f} м"),
+            ("Приведённое расстояние", f"{priv:.0f} м" if est_marshrut else "—"),
             (
                 "Рейсы, кг",
-                ", ".join(f"{m:.1f}" for m in reis) + f"  ({len(reis)} ходок)",
+                (", ".join(f"{m:.1f}" for m in reis) + f"  ({len(reis)} ходок)")
+                if est_marshrut
+                else "нет",
             ),
         ],
         "elementy": elementy,
@@ -290,28 +351,33 @@ def rasschet(uchastki, massa_vv, n_shpurov, glubina, naklon):
             (
                 f"Шпуры под углом более 30° (факт {naklon:.0f}°)",
                 f"{k_ugla:.2f}".replace(".", ","),
-                "Сб. № 89",
-                "применяется",
+                "Сб. № 89, табл. 3.16",
+                "применяется" if naklon > K_UGLA_OT else "не применяется",
             ),
             (
-                "Высота забоя более 2 м",
-                "1,43",
-                "ЕНиР № 86/8-3, табл. 3.8",
-                "не применяется",
+                "Высота забоя свыше 2,0 м (0,70 к выработке)",
+                f"{K_VISOTA:.2f}".replace(".", ","),
+                "Сб. № 89, табл. 3.16",
+                "применяется" if visota else "не применяется",
             ),
             ("Обводнённый забой", "1,05", "Сб. № 89", "не применяется"),
             (
                 f"Подъём от основного горизонта (+3% за каждые 10 м; {nabbor:.1f} м)",
                 f"{k_podem:.2f}".replace(".", ","),
                 OSNOV_KOEF,
-                "применяется",
+                "применяется" if nabbor > 0 else "не применяется",
             ),
         ],
         "itog": [
-            f"К = {k_ugla:.2f} × {k_podem:.2f} = {k_obsh:.2f}",
+            f"К = {k_ugla:.2f} × {k_podem:.2f}"
+            + (f" × {k_visota:.2f}" if visota else "")
+            + f" = {k_obsh:.2f}",
             f"База до коэффициентов: {baza:.1f} мин → цикл взрывания: {fmt_mm(cikl)}",
-            f"Переноска ВМ: {perenoska:.0f} мин ({OSNOV_PER})",
+            f"Переноска ВМ: {perenoska:.0f} мин"
+            + ("" if est_marshrut else " (маршрут не задан, время не учитывается)")
+            + f" ({OSNOV_PER})",
             f"ИТОГО (пришёл — занёс ВМ — зарядил — ушёл): {fmt_mm(perenoska + cikl)}",
+            PRIMECHANIE,
         ],
     }
     return "\n".join(L), data
@@ -338,6 +404,12 @@ class App:
         self.e_nsh = self._entry(self.lf2, "Количество шпуров", 1)
         self.e_glub = self._entry(self.lf2, "Глубина шпура, м", 2)
         self.e_nak = self._entry(self.lf2, "Наклон шпуров, °", 3)
+        self.var_visota = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            self.lf2,
+            text="Высота забоя свыше 2,0 м (K времени = 1,43 — Сб. № 89, табл. 3.16)",
+            variable=self.var_visota,
+        ).grid(row=4, column=0, columnspan=2, sticky="w", padx=4, pady=2)
 
         ttk.Button(root, text="РАССЧИТАТЬ", command=self.on_calc).pack(pady=6)
         ttk.Button(root, text="Сохранить отчёт (Word)", command=self.on_save).pack(
@@ -393,6 +465,7 @@ class App:
                 self._num(self.e_nsh),
                 self._num(self.e_glub),
                 self._num(self.e_nak),
+                visota=self.var_visota.get(),
             )
             self.last_rep = data  # запомнили структуру для кнопки Word
         except ValueError as ex:
