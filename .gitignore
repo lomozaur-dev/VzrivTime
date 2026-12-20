@@ -17,7 +17,9 @@ env/
 *.xlsx
 *.png
 *.jpg
-*.docxgit 
+*.docx
+*.doc
+
 
 # Системное
 Thumbs.db
